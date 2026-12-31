@@ -1,6 +1,6 @@
 # legend-ranked-crawler
 
-Crawls **Legend League II and III** ranked groups from the Clash of Clans API and stores, for every player it can find,
+Crawls the ranked groups of **Dragon 28 - Electro 33 and Legend League II / III** (configurable, any league can be added: see `TARGET_LEAGUES`) from the Clash of Clans API and stores, for every player it can find,
 a compact record: **offensive performance, defensive performance, current army and town hall level**.
 
 ## How it finds players
@@ -17,7 +17,7 @@ seeds (players + Legend I clans)
 * Opponents are always inside the same group (verified on the sample in `docs/`), so groups are the unit of storage.
 * Work is picked by priority so every call is as productive as possible: **new logs for this week's groups → finalize last week's logs → profiles (find new groups) → clan scans (find new players) → live refresh**.
 * A profile call is only spent on a player who is **not already in a known group** this week, so profile calls ≈ number of groups, not number of players.
-* Legend I players are never crawled; their clans are scanned (clan-mates are often Legend II/III).
+* Only the target leagues are crawled (default: Dragon 28-30, Electro 31-33, Legend II, Legend III); players in other leagues are only noted, and their clans are scanned (clan-mates are often in a target league).
 
 ## Seeding
 
@@ -33,7 +33,7 @@ Seeds are remembered in the saved state, so a one-off `extra_seeds` input is eno
 
 ```bash
 export COC_API_KEY=...                       # key whitelisted for the proxy IP 45.79.218.79 (same setup as the old repo)
-export LEGEND1_ROSTER_URL=https://raw.githubusercontent.com/<you>/coc-leaderboard/data/leaderboard.json
+export LEGEND1_ROSTER_URL=https://raw.githubusercontent.com/somebody-is-too-good-2/coc-leaderboard/data/leaderboard.json
 npm run crawl                                # one 30-minute crawl (MAX_MINUTES); resumable: stop any time, Ctrl-C saves
 npm run loop                                 # forever: crawl 30 min, analyze, break 30 min (RUN_MINUTES / BREAK_MINUTES)
 npm run stats                                # progress
@@ -48,6 +48,22 @@ GitHub Actions: add the repository secret **`COC_API_KEY`** (Settings > Secrets 
 State and data live on the orphan branch `crawl-data` (one commit, force-pushed, so history never grows). `KEEP_WEEKS` (default 6 in the workflow) deletes older weeks.
 
 `scripts/test-local.sh` runs the whole loop against a mock API (`scripts/mock-api.mjs`) with no key needed.
+
+## GitHub Actions (all started by the Discord bot)
+
+One workflow per job. The bot starts each one with `workflow_dispatch` on its own schedule. It works out what is due from GitHub's run list, so it survives restarts and also sees runs started by hand. Each workflow also has a cron fallback that skips itself while the bot is alive.
+
+| Workflow | What it does | Bot starts it | Publishes |
+| --- | --- | --- | --- |
+| `crawl.yml` | discovery: profiles, clan scans, first logs of new groups, final sweep of a finished week (`MODE=crawl`, 25 min) | about every 45 min | `state/`, `weeks/` |
+| `refresh.yml` | re-reads this week's logs: top-250 priority lane, then stalest first (`MODE=refresh`, 10 min) | every 15 min | `state/`, `weeks/` |
+| `finalize.yml` | final sweep of the week that just ended (`MODE=finalize`); Monday 05:00 UTC for about a day, until `stats/final.json` has that week | every 15 min in that window | `state/`, `weeks/` |
+| `analyze.yml` | stats + `report.md` for this and last week | after every crawl / refresh / finalize run, and at least every 30 min | `stats/` |
+| `sync-site.yml` | refreshes `vendor/` (army decoder) from the live site; commits to `main` only when it changed | hourly | `main` |
+
+- crawl, refresh and finalize share one crawl state, so they never overlap: the bot waits for the previous one and the workflows share the concurrency group `crawl-legend-ranked` as a backstop. analyze runs alongside them.
+- Every job publishes only the folders it owns onto `crawl-data`, on top of the branch head at that moment (`scripts/data-publish.sh`, force-with-lease, retried), so a crawl and an analyze finishing together cannot overwrite each other. `scripts/data-restore.sh` refuses to start from an empty state when the branch exists but could not be downloaded.
+- A run that gets stuck can no longer sit until the job limit: every API call has a hard 30 s limit, workers still running 2 min after the budget are abandoned, and a watchdog saves and exits 5 min after the budget. Each crawl step also has its own timeout and the publish step runs regardless.
 
 ## Data layout (`data/`)
 
@@ -99,6 +115,16 @@ Players who switch armies during the week blur this. Not available because the l
 * The current season id is read from the game (one profile call), with "anchor + n x 7 days" (`SEASON_ANCHOR`) only as a fallback.
 * If clan member entries carry no league field the crawler has to profile every clan member; the run summary counts these in `clanMembersNoLeague`.
 
+## Final stats of a week
+
+When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in Los Angeles) the next crawl run switches to **finalizing** before it does anything else:
+
+1. every group of the finished week is re-read once, so the stored logs are complete;
+2. **everyone who still has no army** gets a last look at their battle log. Only ranked attacks made *inside the finished week* count, because the log already holds attacks of the new week (the sweep runs for `FINAL_WINDOW_HOURS`, default 24, after the week ended; after that the old battle logs no longer hold that week);
+3. when nothing is left (and nothing failed) the crawler writes `finalSeason` / `finalAt` to `state/meta.json`. The analysis then marks that week `final: true` in `stats/<season>/meta.json` and `report.md`, writes `stats/final.json` (pointer to the newest final week) and the workflow publishes the week once as the branch `final-<season>`.
+
+The hourly runs continue the sweep until it is complete, so a big week simply finishes over a few runs. The new week's logs start right after.
+
 ## Settings (environment variables)
 
 | Variable | Default | |
@@ -108,12 +134,14 @@ Players who switch armies during the week blur this. Not available because the l
 | `MAX_RPS` / `CONCURRENCY` | 20 / 20 | request rate / parallel workers (`MAX_RPS=0` = unthrottled) |
 | `MAX_MINUTES` | 30 | time budget of one run |
 | `RUN_MINUTES` / `BREAK_MINUTES` | 30 / 30 | used by `npm run loop` |
-| `TARGET_LEAGUES` | `L2,L3` | which Legend tiers to crawl (`L1` allowed) |
+| `TARGET_LEAGUES` | `dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3` | which leagues to crawl: `L1`/`L2`/`L3` = Legend I/II/III, otherwise the league name as a slug (`electro-33`, `dragon-28`), or `ALL` |
+| `ANALYZE_LEAGUES` | same as `TARGET_LEAGUES` | which leagues the stats and dashboard include (`ALL` allowed) |
 | `ARMIES` | 1 | read each player's battle log for their current army |
 | `REFRESH_HOURS` | 24 | re-read this week's logs when older (0 = never) |
 | `CLAN_TTL_HOURS` | 168 | re-scan clans after this long |
 | `CRAWL_PREVIOUS` | 0 | also crawl previous-week groups |
 | `FINALIZE` | 1 | final re-read of last week after rollover |
+| `FINAL_WINDOW_HOURS` | 24 | how long after a week ended the no-army sweep still runs |
 | `KEEP_WEEKS` | 0 (all) | delete older weeks |
 | `MAX_CALLS` | 0 | stop after N calls (test runs) |
 | `DATA_DIR` | `data` | |

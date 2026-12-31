@@ -27,6 +27,22 @@ export function legendTier(lg) {
   return 'other';
 }
 
+// Tier code for ANY league, so every league can be crawled and stored:
+//   Legend I/II/III -> 'L1' | 'L2' | 'L3'   (unchanged)
+//   any other named league -> its name as a slug without the word "league" ("Electro League 32" -> 'electro-32', "Dragon League" -> 'dragon')
+//   no league at all -> 'unranked' (never in a ranked group, so never crawled)
+// The full league name is still stored per player (ln), so nothing is lost if a slug ever needs to change.
+export function leagueCode(lg) {
+  if (!lg) return 'unranked';
+  const t = legendTier(lg);
+  if (t !== 'other') return t;
+  const slug = String(lg.name || '').trim().toLowerCase().replace(/\bleague\b/g, ' ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'unranked';
+}
+// The leagues crawled / analyzed by default: Dragon 28-30, Electro 31-33, Legend II and III. TARGET_LEAGUES / ANALYZE_LEAGUES override it ('ALL' = every league).
+export const DEFAULT_LEAGUES = 'dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3';
+export const isLegendTier = t => t === 'L1' || t === 'L2' || t === 'L3';
+
 // ---------- json / gz json ----------
 export function readGz(file, fallback = null) {
   try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file))); } catch { return fallback; }
@@ -36,6 +52,29 @@ export function writeGz(file, obj) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(obj), { level: 6 }));
   fs.renameSync(tmp, file);
+}
+// ---------- sharded players state ----------
+// One players.json.gz outgrew GitHub's 100 MB per-file push limit (~4.9M players), so the map is split across
+// PLAYER_SHARDS files by a stable hash of the tag. Reading merges whatever shards exist (any shard count) and
+// falls back to the legacy single file, so old data migrates on the first save.
+export const PLAYER_SHARDS = Number(env.PLAYER_SHARDS || 64);
+const shardOf = (tag, n) => { let h = 2166136261; for (let i = 0; i < tag.length; i++) { h ^= tag.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) % n; };
+export function readPlayers() {
+  const out = {};
+  if (fs.existsSync(paths.playersDir)) {
+    for (const f of fs.readdirSync(paths.playersDir).filter(f => /^\d+\.json\.gz$/.test(f)).sort()) Object.assign(out, readGz(path.join(paths.playersDir, f), {}));
+    if (Object.keys(out).length) return out;
+  }
+  return readGz(paths.players, {});
+}
+export function writePlayers(players) {
+  const parts = Array.from({ length: PLAYER_SHARDS }, () => ({}));
+  for (const [tag, p] of Object.entries(players)) parts[shardOf(tag, PLAYER_SHARDS)][tag] = p;
+  fs.mkdirSync(paths.playersDir, { recursive: true });
+  const keep = new Set();
+  parts.forEach((part, i) => { const name = String(i).padStart(2, '0') + '.json.gz'; keep.add(name); writeGz(path.join(paths.playersDir, name), part); });
+  for (const f of fs.readdirSync(paths.playersDir)) if (!keep.has(f)) fs.rmSync(path.join(paths.playersDir, f), { force: true }); // stale shards from a different shard count
+  fs.rmSync(paths.players, { force: true });                                                                                   // legacy single file
 }
 export function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -63,7 +102,8 @@ export const parseTags = s => String(s || '').split(/[\s,;]+/).filter(t => /^#*[
 // ---------- layout ----------
 export const DATA_DIR = env.DATA_DIR || 'data';
 export const paths = {
-  players: path.join(DATA_DIR, 'state', 'players.json.gz'),
+  players: path.join(DATA_DIR, 'state', 'players.json.gz'),        // legacy single file (read for migration, then removed)
+  playersDir: path.join(DATA_DIR, 'state', 'players'),             // sharded: players/00.json.gz ... (each stays far below GitHub's 100 MB file limit)
   clans: path.join(DATA_DIR, 'state', 'clans.json.gz'),
   groups: path.join(DATA_DIR, 'state', 'groups.json.gz'),
   meta: path.join(DATA_DIR, 'state', 'meta.json'),
