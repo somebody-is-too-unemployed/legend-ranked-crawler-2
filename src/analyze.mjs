@@ -30,7 +30,7 @@ const ANALYZE_LIST = String(env.ANALYZE_LEAGUES || DEFAULT_LEAGUES).split(',').m
 const analyzeLeague = l => !l || ANALYZE_LIST.includes('all') || ANALYZE_LIST.includes(String(l).toLowerCase());
 // Ordering (higher league first) and display name for any league code: Legend I/II/III (L1-L3) sit above every numbered league ('electro-33' = 33, 'dragon-28' = 28).
 const cap = s => s.replace(/\b\w/g, c => c.toUpperCase());
-const leagueId = c => ({ L1: 103, L2: 102, L3: 101 })[c] || +((/(\d+)$/.exec(c || '') || [])[1]) || 0;
+const leagueId = c => { const n = ({ L1: 36, L2: 35, L3: 34 })[c] || +((/(\d+)$/.exec(c || '') || [])[1]) || 0; return n ? 105000000 + n : 0; };
 const leagueName = c => (!c ? null : c === 'L1' ? 'Legend League I' : c === 'L2' ? 'Legend League II' : c === 'L3' ? 'Legend League III' : /^(.*)-(\d+)$/.test(c) ? c.replace(/^(.*)-(\d+)$/, (_, n, k) => cap(n.replace(/-/g, ' ')) + ' League ' + k) : cap(c.replace(/-/g, ' ')) + ' League');
 const isLeagueScope = k => k !== 'all' && !/^th\d+$/.test(k);
 
@@ -210,7 +210,7 @@ function processSeason(season, SITE) {
         tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
         na: (rec.aw || 0) + (rec.al || 0), nd: (rec.dw || 0) + (rec.dl || 0),
         la: o[0], ld: d[0], s3: o[1], st: 3 * o[1] + 2 * o[2] + o[3], pct: o[5], ot: o[6],
-        dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o,
+        dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o, gw: [rec.aw || 0, rec.al || 0, rec.dw || 0, rec.dl || 0],
       };
       row.w3 = wilson(row.s3, row.la);
       for (const t of targets) {
@@ -275,7 +275,7 @@ function processSeason(season, SITE) {
   for (const [k, t] of Object.entries(SC)) {
     if (!t.G.tracked) continue;
     const G = t.G;
-    summary[k] = { ...G, rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
+    summary[k] = { ...G, dz: G.dstars[0], rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
     const L = poolFor(k);
     writeJson(path.join(out, 'scopes', `${k}.json`), {
       schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, cutoffs: finishCuts(CUTS, k), leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
@@ -308,6 +308,24 @@ function processSeason(season, SITE) {
       comp: { troop: list(t.comp.troop, id => idName('troop', id), 'id'), spell: list(t.comp.spell, id => idName('spell', id), 'id'), pet: list(t.comp.pet, x => x, 'name'), equip: list(t.comp.equip, x => x, 'name') },
     });
   }
+  // ----- rank pools per town hall: the bot places a player's LIVE numbers among these (best first, same vectors as its RANK_METRICS) -----
+  const byTh = new Map();
+  for (const r of rows) if (r.th >= MIN_TH) (byTh.get(r.th) || byTh.set(r.th, []).get(r.th)).push(r);
+  const VECS = {
+    global: [r => r.hasLg, r => [r.lid, r.tr]], attack: [r => r.la > 0 && r.na >= MIN_ATK, r => [r6(wilson(r.s3, r.la)), r.la]],
+    stars: [r => r.la > 0 && r.na >= MIN_ATK, r => [r6(r.st / r.la), r.la]], most3: [r => r.la > 0, r => [r.s3, r.la]],
+    defense: [r => r.ld > 0 && r.nd >= MIN_DEF, r => [r6(r.dst / r.ld), r.ld], -1], zero: [r => r.ld > 0, r => [r.dz, r.ld]],
+    offtr: [r => r.la > 0, r => [r.ot, r.la]], deftr: [r => r.ld > 0, r => [r.dt, r.ld]],
+    wins: [r => r.gw[0] + r.gw[1] > 0, r => [r.gw[0], -r.gw[1]]], dwins: [r => r.gw[2] + r.gw[3] > 0, r => [r.gw[2], -r.gw[3]]],
+  };
+  for (const [th, list] of byTh) {
+    const pool = { league: {} };
+    for (const [name, [has, vec, dir = 1]] of Object.entries(VECS)) pool[name] = list.filter(has).map(vec).sort((a, b) => dir * (b[0] - a[0]) || b[1] - a[1]);
+    for (const r of list) if (r.hasLg) (pool.league[r.lid] ||= []).push(r.tr);
+    for (const trs of Object.values(pool.league)) trs.sort((a, b) => b - a);
+    writeGz(path.join(out, 'ranks', `th${th}.json.gz`), pool);
+  }
+
   writeJson(path.join(out, 'summary.json'), { schema: SCHEMA, week, generatedAt, scopes: summary });
 
   // ----- player files: one per last two characters of the tag -----

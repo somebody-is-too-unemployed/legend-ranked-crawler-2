@@ -58,7 +58,7 @@ const deadline = started + MAX_MINUTES * 60_000;
 setTimeout(() => { console.error('watchdog: still running 5 min past the budget - saving and exiting'); try { S.save(); } catch (e) { console.error('watchdog save failed:', e.message); } process.exit(0); }, (MAX_MINUTES + 5) * 60_000);
 let stopping = false, fatal = null;
 const c = { log: 0, logFinal: 0, logRefresh: 0, profile: 0, clan: 0, fail: 0, newPlayers: 0, newGroups: 0, newClans: 0,
-            logMismatch: 0, probe: 0, unchanged: 0, armyHarvest: 0, armySaved: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
+            logMismatch: 0, probe: 0, unchanged: 0, armyHarvest: 0, armySaved: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, thHigh: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
 
 // ---------- time / season ----------
 const anchorSeason = () => SEASON_ANCHOR + Math.floor((nowSec() - SEASON_ANCHOR) / SEASON_SECONDS) * SEASON_SECONDS;
@@ -74,6 +74,8 @@ class Queue { // higher league weight first, first-in first-out inside a weight
 const qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
 let probes = [], lastProbeScan = 0, nTasks = 0, nRefresh = 0;
 // army and town hall lookups wait in their own queues: other members' battle logs usually answer them for free first
+const TH_OFFSET = Number(env.TH_OFFSET ?? 1); // see harvest(); thHigh in the run summary counts values that came out too high
+const qFix = []; let fixBuilt = false;
 const qLive = [], qTh = [], queuedLive = new Set(), queuedTh = new Set();
 function later(queue, set, job) { const k = `${job.season}|${job.tag}`; if (!set.has(k)) { set.add(k); queue.push(job); } }
 function takeRandom(queue) { if (!queue.length) return undefined; const i = Math.floor(Math.random() * queue.length), x = queue[i]; queue[i] = queue[queue.length - 1]; queue.pop(); return x; } // random: parallel workers land in different groups
@@ -158,7 +160,7 @@ async function doProfile(tag) {
   const res = await api(`/players/${enc(tag)}`);
   if (res === undefined) { c.fail++; return false; }
   if (res === null) { p.x = 1; c.gone++; return true; }
-  p.pt = nowSec(); p.n = res.name; p.th = res.townHallLevel;
+  p.pt = nowSec(); p.n = res.name; p.th = res.townHallLevel; p.thv = 1;
   const lg = leagueOf(res), tier = leagueCode(lg);
   p.l = tier; p.ln = lg?.name || null;
   c.leagueNames[lg?.name || 'none'] = (c.leagueNames[lg?.name || 'none'] || 0) + 1;
@@ -192,7 +194,7 @@ async function doClan(tag) {
     if (!lgObj) c.clanMembersNoLeague++;
     const tier = lgObj ? leagueCode(lgObj) : null; // null = unknown -> needs a profile
     const p = S.players[t] ||= (c.newPlayers++, {});
-    p.n = m.name || p.n; p.c = tag; p.th = m.townHallLevel || p.th;
+    p.n = m.name || p.n; p.c = tag; if (m.townHallLevel) { if (!p.thv && p.th > m.townHallLevel) c.thHigh++; p.th = m.townHallLevel; p.thv = 1; }
     if (!(p.cg && p.cg[1] >= cur())) { p.l = tier ?? p.l; if (lgObj) p.ln = lgObj.name; }
     if (isLegendTier(tier)) legend++;
     if (tier === null || isTarget(tier)) enqueueProfile(t);
@@ -234,9 +236,10 @@ function harvest(tag, items) {
     if (!e.opponentPlayerTag || !BATTLE_TYPES.includes(String(e.battleType || '').toLowerCase())) continue;
     const o = norm(e.opponentPlayerTag), q = S.players[o];
     if (!q || q.cg?.[0] !== g[0] || q.cg[1] !== s) continue;
-    const th = e.opponentTownHallLevel; if (th) q.th = th;
+    const th = e.opponentTownHallLevel ? e.opponentTownHallLevel + TH_OFFSET : 0;
+    if (th && (!q.thv || th > q.th)) q.th = th; // a value from a profile / clan scan wins, unless this is an upgrade
     const r = S.groupFile(s, g[0]).p[o]; if (!r) continue;
-    if (th) r.th = th;
+    if (q.th) r.th = q.th;
     const at = parseBattleTime(e.battleTimestamp ?? e.battleTime);
     if (e.attack === false && e.armyShareCode && at >= s && at < s + SEASON_SECONDS && at > (r.at || 0)) { r.a = e.armyShareCode; r.at = at; c.armyHarvest++; }
   }
@@ -261,7 +264,7 @@ async function doTh({ season, group, tag }) {
   if (!p.th) {
     const pr = await api(`/players/${enc(tag)}`);
     if (pr === undefined) return false;
-    if (pr?.townHallLevel) { p.th = pr.townHallLevel; c.thFetched++; }
+    if (pr?.townHallLevel) { p.th = pr.townHallLevel; p.thv = 1; c.thFetched++; }
   }
   const r = S.groupFile(season, group).p[tag]; if (r && p.th) r.th = p.th;
   return true;
@@ -387,6 +390,8 @@ function nextTask() {
 }
 function pickTask() {
   let j;
+  if ((j = qFix.pop())) return { t: 'fix', tag: j };
+  if (fixBuilt) S.meta.thFix = 1;
   if (DO_FINAL && finalPending()) {
     while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
     while ((j = qArmy.pop())) { if (!inflight.has(`A${j.season}|${j.tag}`)) return { t: 'army', ...j }; }
@@ -402,7 +407,7 @@ function pickTask() {
   if (DO_DISCOVER) while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   return null;
 }
-const keyOfTask = t => t.t === 'live' ? `V${t.season}|${t.tag}` : t.t === 'th' ? `T${t.season}|${t.tag}` : t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
+const keyOfTask = t => t.t === 'fix' ? `X${t.tag}` : t.t === 'live' ? `V${t.season}|${t.tag}` : t.t === 'th' ? `T${t.season}|${t.tag}` : t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
 
 // ---- change detection: every PROBE_MIN minutes read ONE member's log per group; the response shows who else has new battles ----
 function queueProbes() {
@@ -432,6 +437,10 @@ function buildQueues() {
     if (g.s !== cur() && g.s !== prev()) continue;
     if (!g.l && !CRAWL_PREVIOUS) continue;
     // finishing last week: stored players need no re-read unless their totals moved, so queue one probe per group and let its response decide
+    if (!S.meta.thFix && g.s === cur() && (DO_REFRESH || DO_DISCOVER)) {
+      fixBuilt = true;
+      qFix.push(...g.m.filter(t => S.players[t]?.cg?.[1] === g.s).sort(() => Math.random() - 0.5).slice(0, 8));
+    }
     const old = g.s === prev() && finalPending();
     const stored = old || g.s === cur() ? readGz(paths.groupFile(g.s, g.g), null)?.p : null;
     if (stored && g.s === cur()) for (const t of g.m) {
@@ -471,7 +480,7 @@ async function worker() {
     }
     const k = keyOfTask(t); inflight.add(k);
     try {
-      const ok = t.t === 'live' ? await doLive(t) : t.t === 'th' ? await doTh(t) : t.t === 'army' ? await doArmy(t) : t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
+      const ok = t.t === 'fix' ? (await latestArmy(t.tag)) !== undefined : t.t === 'live' ? await doLive(t) : t.t === 'th' ? await doTh(t) : t.t === 'army' ? await doArmy(t) : t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
       if (t.kind === 'refresh') { pendingRefresh.delete(`${t.season}|${t.tag}`); if (t.probe) probing.delete(`${t.season}|${t.group}`); }
       if (!ok && t.t === 'log') { queuedLog.delete(`${t.season}|${t.tag}`); if (t.kind === 'final') c.finalFail++; }
     } catch (e) { fatal = e; } finally { inflight.delete(k); }
