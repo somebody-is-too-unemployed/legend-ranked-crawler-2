@@ -86,6 +86,8 @@ function loadSite(dir) {
   const ctx = vm.createContext({ console, document: stub(), window: stub(), navigator: stub(), location: stub(), localStorage: stub(), sessionStorage: stub(), innerWidth: 1000, setTimeout, clearTimeout, URL });
   for (const f of files) vm.runInContext(fs.readFileSync(f, 'utf8'), ctx, { filename: f, timeout: 10000 });
   vm.runInContext(CLASSIFIER_PATCH, ctx, { filename: 'classifier-patch.mjs', timeout: 10000 });
+  vm.runInContext('globalThis.deduceStrategyName = deduceStrategyName; globalThis.OPENER_PARTS = OPENER_PARTS;', ctx);
+  vm.runInContext(fs.readFileSync(path.join(dir, 'bot-names.js'), 'utf8'), ctx, { filename: 'bot-names.js', timeout: 10000 });
   // Equipment the website's table doesn't know yet (vendor/ is re-synced from the site, so they are added here, only when still missing):
   // 61 Portal Pendant (Minion Prince), 63 Blizzard Axe (Barbarian King, the first Legendary equipment, Craft Event from 9 Dec 2026).
   vm.runInContext("(function () { const eq = ARMY_IDS && ARMY_IDS.equip; if (!eq) return; if (!eq[61]) eq[61] = ['Portal Pendant', 'equipment/portal_pendant.webp']; if (!eq[63]) eq[63] = ['Blizzard Axe', 'equipment/blizzard_axe.webp']; })();", ctx);
@@ -109,12 +111,20 @@ function openerIconPaths(SITE, raw, code) {
 }
 
 // ---------- accumulators ----------
-// Hit rate = 3-star rate. The distribution only counts players with HIT_MIN+ logged attacks: 20 five-percent buckets (0-4.9% ... 95-99.9%) plus b[20] = exactly 100%.
+// Hit rate = 3-star rate. A single league is plotted by NUMBER of triples (t[k] = players with k of them), over players with min+ attacks:
+// 20, or all of them in leagues that have fewer battles than that. Scopes mixing leagues (all, town hall) use 5% buckets b[0..19] + b[20] = 100%,
+// over players who used at least half of their league's battles.
 const HIT_MIN = 20;
-const mkHit = () => ({ min: HIT_MIN, n: 0, perfect: 0, b: new Array(21).fill(0) });
+const maxAttacksFor = l => (l === 'L3' ? 24 : /^L[12]$/.test(l) ? 30 : /^electro/.test(l) ? 18 : /^dragon/.test(l) ? 14 : /^(golem|pekka|titan)/.test(l) ? 12 : /^(valkyrie|witch)/.test(l) ? 10 : /^(archer|wizard)/.test(l) ? 8 : /^(skeleton|barbarian)/.test(l) ? 6 : 30);
+const mkHit = league => {
+  const b = new Array(21).fill(0);
+  if (!league) return { mixed: true, min: 0, n: 0, perfect: 0, b };
+  const maxAtt = maxAttacksFor(league);
+  return { min: Math.min(HIT_MIN, maxAtt), maxAtt, n: 0, perfect: 0, b, t: new Array(maxAtt + 1).fill(0) };
+};
 const mkG = () => ({ tracked: 0, players: 0, active: 0, attGame: 0, defGame: 0, att: 0, st: 0, s3: 0, pct: 0, def: 0, dst: 0, dpct: 0, ot: 0, dt: 0, complete: 0, astars: [0, 0, 0, 0], dstars: [0, 0, 0, 0] });
-const mkScope = () => ({
-  G: mkG(), hit: mkHit(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
+const mkScope = league => ({
+  G: mkG(), hit: mkHit(league), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
   hero: new Map(), opener: new Map(), strat: new Map(),                 // filled by the site's tallyArmyStats / noteStratPlayer
   duke: [0, 1].map(() => ({ n: 0, p: 0, st: 0, s3: 0, pct: 0 })),
   comp: { troop: new Map(), spell: new Map(), pet: new Map(), equip: new Map() },
@@ -194,7 +204,7 @@ function processSeason(season, SITE) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
       const th = rec.th || 0;
-      const targets = [SC.all]; if (l) targets.push(SC[l] ||= mkScope()); if (th >= MIN_TH) targets.push(getTh(th));
+      const targets = [SC.all]; if (l) targets.push(SC[l] ||= mkScope(l)); if (th >= MIN_TH) targets.push(getTh(th));
       const o = rec.o || [0, 0, 0, 0, 0, 0, 0], d = rec.d || [0, 0, 0, 0, 0, 0, 0];
       const row = {
         tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
@@ -210,7 +220,11 @@ function processSeason(season, SITE) {
         if (row.logged) {
           G.att += row.la; G.st += row.st; G.s3 += row.s3; G.pct += row.pct; G.ot += row.ot; for (let i = 0; i < 4; i++) G.astars[i] += row.ah[i];
           G.def += row.ld; G.dst += row.dst; G.dpct += row.dpct; G.dt += row.dt; for (let i = 0; i < 4; i++) G.dstars[i] += row.dh[i];
-          if (row.la >= HIT_MIN) { const h = t.hit; h.n++; if (row.s3 >= row.la) { h.perfect++; h.b[20]++; } else h.b[Math.min(19, Math.floor(100 * row.s3 / row.la / 5))]++; }
+          const h = t.hit;
+          if (row.la >= (h.mixed ? (l ? maxAttacksFor(l) / 2 : HIT_MIN) : h.min)) {
+            h.n++; if (h.t) h.t[row.s3] = (h.t[row.s3] || 0) + 1;
+            if (row.s3 >= row.la) { h.perfect++; h.b[20]++; } else h.b[Math.min(19, Math.floor(100 * row.s3 / row.la / 5))]++;
+          }
           G.complete += row.ok; if (row.la || row.ld) G.players++; if (row.na >= MIN_ATK) G.active++;
           tm.la += row.la; tm.st += row.st; tm.s3 += row.s3; tm.pct += row.pct; tm.ot += row.ot; tm.ld += row.ld; tm.dst += row.dst; tm.dt += row.dt;
         }
