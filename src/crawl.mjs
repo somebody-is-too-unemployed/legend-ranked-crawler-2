@@ -25,23 +25,21 @@ if (!['all', 'crawl', 'refresh', 'finalize'].includes(MODE)) { console.error(`MO
 const DO_DISCOVER = MODE === 'all' || MODE === 'crawl';
 const DO_REFRESH = MODE === 'all' || MODE === 'refresh';
 const DO_FINAL = MODE !== 'refresh';
-const MAX_MINUTES = Number(env.MAX_MINUTES) || 30;   // one run crawls for 30 minutes, then stops (the scheduler / run-loop adds the break)
-const CONCURRENCY = Number(env.CONCURRENCY) || 20;
+const MAX_MINUTES = Math.min(Number(env.MAX_MINUTES) || 30, Number(env.MINUTES_CAP) || 40); // hard cap: a job (restore + crawl + publish) stays under 45 min whatever the dispatcher asks for
+const CONCURRENCY = Number(env.CONCURRENCY) || 48;
 // Default: Dragon 28-30, Electro 31-33, Legend II and III. Override with TARGET_LEAGUES = 'ALL' (every league) or a comma list of tier codes, e.g. TARGET_LEAGUES=L1,L2,L3 or L2,L3 for the old behaviour.
 // Codes: L1 L2 L3 for Legend I/II/III, otherwise the league name as a slug (electro-32, dragon, ...); see leagueCode() in lib.mjs.
 const TARGET_LIST = String(env.TARGET_LEAGUES || DEFAULT_LEAGUES).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const TARGET_ALL = TARGET_LIST.includes('all');
 const TARGETS = new Set(TARGET_LIST.map(s => (/^l[123]$/.test(s) ? s.toUpperCase() : s)));
 const isTarget = t => !!t && t !== 'unranked' && t !== 'other' && (TARGET_ALL || TARGETS.has(t));
-// the priority lane (top TOP_N per league) only covers these leagues: refreshing the top 250 of every league every few minutes would eat the whole call budget
-const TOP_LEAGUES = String(env.TOP_LEAGUES || 'L1,L2,L3').split(',').map(s => s.trim()).filter(Boolean).map(s => (/^l[123]$/i.test(s) ? s.toUpperCase() : s.toLowerCase()));
 const ARMIES = (env.ARMIES ?? '1') !== '0';                 // read /battlelog once per player to get their current (latest) attack army
 const BATTLE_TYPES = (env.BATTLE_TYPES || 'ranked').split(',').map(s => s.trim().toLowerCase()); // only battleType "ranked" counts
 const CRAWL_PREVIOUS = (env.CRAWL_PREVIOUS ?? '0') === '1'; // also crawl each profiled player's previous-week group (league of that group is unknown)
 const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week rolls over, re-read last week's logs once so they are final
-const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week's logs when older than this (0 = never); stalest first, so the crawl keeps cycling through everyone
-const TOP_N = Number(env.TOP_N ?? 250);                      // priority refresh: the top N players per league by offense trophies and by defense trophies (0 = off)
-const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whenever their log is older than this many minutes
+const PROBE_MIN = Number(env.PROBE_MIN) || 10;               // each of this week's groups is checked for new battles this often (one call per group)
+const WEIGHTS = Object.fromEntries(String(env.LEAGUE_WEIGHTS || 'L1=5,L2=4,L3=3,electro-33=3,electro-32=2,electro-31=2').split(',').map(s => s.split('=')).map(([k, v]) => [k.trim().toLowerCase(), Number(v) || 1]));
+const weight = l => WEIGHTS[String(l || '').toLowerCase()] || 1; // higher = served first; unlisted leagues are 1
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
 const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
@@ -58,7 +56,7 @@ const deadline = started + MAX_MINUTES * 60_000;
 setTimeout(() => { console.error('watchdog: still running 5 min past the budget - saving and exiting'); try { S.save(); } catch (e) { console.error('watchdog save failed:', e.message); } process.exit(0); }, (MAX_MINUTES + 5) * 60_000);
 let stopping = false, fatal = null;
 const c = { log: 0, logFinal: 0, logRefresh: 0, profile: 0, clan: 0, fail: 0, newPlayers: 0, newGroups: 0, newClans: 0,
-            logMismatch: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
+            logMismatch: 0, probe: 0, unchanged: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
 
 // ---------- time / season ----------
 const anchorSeason = () => SEASON_ANCHOR + Math.floor((nowSec() - SEASON_ANCHOR) / SEASON_SECONDS) * SEASON_SECONDS;
@@ -66,8 +64,14 @@ const cur = () => S.meta.season;
 const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
-class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qTop = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+class Queue { // higher league weight first, first-in first-out inside a weight
+  constructor() { this.b = new Map(); this.size = 0; }
+  push(x) { const w = x?.league ? weight(x.league) : 1; let q = this.b.get(w); if (!q) this.b.set(w, q = { a: [], i: 0 }); q.a.push(x); this.size++; }
+  pop() { let best = -Infinity, bq; for (const [w, q] of this.b) if (q.i < q.a.length && w > best) { best = w; bq = q; } if (!bq) return undefined; this.size--; return bq.a[bq.i++]; }
+}
+const qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+let probes = [], lastProbeScan = 0;
+const pendingRefresh = new Set(), probing = new Set();
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
 function needProfile(p) {
@@ -86,8 +90,7 @@ function logWanted(kind, season, tag) {
   const lt = S.players[tag]?.lt?.[season];
   const end = season + SEASON_SECONDS;
   if (kind === 'new') return !lt;
-  if (kind === 'final') return !lt || lt < end;
-  return !!lt && lt < end && lt < nowSec() - REFRESH_HOURS * 3600; // refresh
+  return !lt || lt < end; // final
 }
 function enqueueLog(season, group, tag, league) {
   const k = `${season}|${tag}`;
@@ -231,7 +234,12 @@ async function doLogs(job) {
   const p = S.players[tag] ||= {};
   p.lt ||= {};
   if (res === undefined) { c.fail++; return false; }
-  if (res === null) { p.lt[season] = season + SEASON_SECONDS; c.gone++; return true; } // group gone: don't ask again
+  if (res === null) { // group gone: don't ask again
+    p.lt[season] = season + SEASON_SECONDS; c.gone++;
+    const old = S.groups[`${season}|${group}`];
+    if (old) { old.ts = nowSec(); if (kind === 'final') for (const t of old.m) { const q = S.players[t]; if (q) (q.lt ||= {})[season] = season + SEASON_SECONDS; } }
+    return true;
+  }
   const g = registerGroup(season, group, job.league);
   const members = (res.members || []).map(m => ({
     tag: norm(m.playerTag), name: m.playerName, clanTag: m.clanTag ? norm(m.clanTag) : null, clanName: m.clanName || null,
@@ -260,7 +268,7 @@ async function doLogs(job) {
   }
   if (p.th) me.th = p.th;
   if (ARMIES && season === cur()) {
-    if (kind === 'refresh' && me.a && me.o[0] === prevAttacks) c.armySkipped = (c.armySkipped || 0) + 1; // no new attacks since the last read: the army can't have changed, save the call
+    if (kind === 'refresh' && me.o[0] === prevAttacks) c.armySkipped = (c.armySkipped || 0) + 1; // no new attacks since the last read: the army can't have changed, save the call
     else {
       const army = await latestArmy(tag);
       if (army) { me.a = army[0]; me.at = army[1]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
@@ -274,6 +282,21 @@ async function doLogs(job) {
   p.lt[season] = nowSec();
   const keep = Object.keys(p.lt).sort().slice(-3); // remember only the latest 3 seasons
   for (const k of Object.keys(p.lt)) if (!keep.includes(k)) delete p.lt[k];
+
+  // One response carries every member's win/loss totals: only members whose totals moved need their own log read again.
+  const end = season + SEASON_SECONDS;
+  const live = season === cur() && DO_REFRESH, sweep = season === prev() && DO_FINAL && finalPending();
+  if (live || sweep) for (const m of members) {
+    const r = gf.p[m.tag], q = S.players[m.tag];
+    if (m.tag === tag || !r.o || !r.d || !q?.lt?.[season] || q.lt[season] >= end) continue; // never read (new / final queues) or already complete
+    const same = m.aw + m.al === r.o[0] && m.dw + m.dl === r.d[0];
+    if (same) {
+      q.lt[season] = nowSec(); c.unchanged++; // what is stored is still the whole log
+      if (sweep && ARMIES && !r.a && !r.af && armySweepOpen()) qArmy.push({ season, group, tag: m.tag, league: g.l });
+    } else if (live && !pendingRefresh.has(`${season}|${m.tag}`)) {
+      pendingRefresh.add(`${season}|${m.tag}`); qRefresh.push({ kind: 'refresh', season, group, tag: m.tag, league: g.l });
+    }
+  }
 
   // every member of the group: remember the group, queue their logs, note their clans
   g.m = members.map(m => m.tag); g.ts = nowSec();
@@ -315,69 +338,32 @@ function nextTask() {
   }
   if (DO_DISCOVER) while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_FINAL) while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
-  if (DO_REFRESH && !qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
-  while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_REFRESH) {
+    while ((j = qRefresh.pop())) { if (!inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+    if (!probes.length && Date.now() - lastProbeScan > 10_000) { lastProbeScan = Date.now(); queueProbes(); }
+    while ((j = probes.shift())) { if (!inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  }
   if (DO_DISCOVER) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   if (DO_DISCOVER) for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
-  if (DO_REFRESH) while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER) while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
-  // nothing left but time remains: queue the next lap of refreshes (at most once a minute)
-  if (DO_REFRESH && Date.now() - lastTopUp > 60_000 && Date.now() < deadline - 30_000) { lastTopUp = Date.now(); if (topUpRefresh()) return nextTask(); }
   return null;
 }
 const keyOfTask = t => t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
 
-// ---- priority lane: top TOP_N per league by offense trophies and by defense trophies, re-read every TOP_REFRESH_MIN minutes ----
-let topSet = [], topSetAt = 0, lastTopQ = 0;
-function backfillTrophies() { // one-off per week: players read before this field existed get ot / dt from their stored group file
-  let n = 0;
-  for (const g of Object.values(S.groups)) {
-    if (g.s !== cur() || !g.l) continue;
-    const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
-    for (const [t, r] of Object.entries(gf.p || {})) { const p = S.players[t]; if (p && r.o && r.d) { p.ot = r.o[6]; p.dt = r.d[6]; n++; } }
+// ---- change detection: every PROBE_MIN minutes read ONE member's log per group; the response shows who else has new battles ----
+function queueProbes() {
+  const now = nowSec(), due = [];
+  for (const [key, g] of Object.entries(S.groups)) {
+    if (g.s !== cur() || !isTarget(g.l) || probing.has(key) || now - g.ts < PROBE_MIN * 60) continue;
+    let pick, oldest = Infinity; // the member read longest ago, so the probe's own log read is never wasted on the same player
+    for (const t of g.m) { const lt = S.players[t]?.lt?.[g.s]; if (lt && lt < g.s + SEASON_SECONDS && lt < oldest && !pendingRefresh.has(`${g.s}|${t}`)) { oldest = lt; pick = t; } }
+    if (pick) due.push({ score: (now - g.ts) * weight(g.l), key, job: { kind: 'refresh', probe: true, season: g.s, group: g.g, tag: pick, league: g.l } });
   }
-  console.log(`priority lists: trophies filled in for ${n} players`);
-}
-function computeTopSet() {
-  const by = Object.fromEntries(TOP_LEAGUES.map(l => [l, []]));
-  for (const g of Object.values(S.groups)) {
-    if (g.s !== cur() || !by[g.l]) continue;
-    for (const t of g.m) { const p = S.players[t]; if (p && p.ot !== undefined) by[g.l].push([t, g, p]); }
-  }
-  const set = new Map();
-  for (const arr of Object.values(by)) for (const f of ['ot', 'dt']) {
-    arr.sort((a, b) => b[2][f] - a[2][f]);
-    for (const [t, g] of arr.slice(0, TOP_N)) set.set(t, { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
-  }
-  topSet = [...set.values()]; topSetAt = Date.now();
-}
-function fillTop() { // queue the priority players whose log is older than TOP_REFRESH_MIN, stalest first
-  if (!(TOP_N > 0)) return 0;
-  if (Date.now() - topSetAt > 5 * 60_000) computeTopSet();
-  const due = topSet.filter(j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; })
-    .sort((a, b) => S.players[a.tag].lt[a.season] - S.players[b.tag].lt[b.season]);
-  for (const j of due) qTop.push(j);
-  return due.length;
-}
-const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
-
-// Everyone in this week's groups whose log is older than REFRESH_HOURS, stalest first. Called at the start of a run and again
-// whenever all other work is done, so after discovery finishes the crawl keeps cycling through every player until the time is up.
-let lastTopUp = 0;
-function topUpRefresh() {
-  if (!(REFRESH_HOURS > 0)) return 0;
-  const jobs = [];
-  for (const g of Object.values(S.groups)) {
-    if (g.s !== cur() || !g.l) continue;
-    for (const t of g.m) if (logWanted('refresh', g.s, t)) jobs.push({ lt: S.players[t].lt[g.s], j: { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l } });
-  }
-  jobs.sort((a, b) => a.lt - b.lt);
-  for (const x of jobs) qRefresh.push(x.j);
-  return jobs.length;
+  due.sort((a, b) => b.score - a.score); // stalest first, weighted by league: nobody starves
+  probes = due.map(x => { probing.add(x.key); pendingRefresh.add(`${x.job.season}|${x.job.tag}`); c.probe++; return x.job; });
 }
 
 function buildQueues() {
-  if (DO_REFRESH && TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
   // players that still need a profile (seeds first)
   const tags = Object.keys(S.players);
   for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
@@ -391,12 +377,15 @@ function buildQueues() {
   for (const g of Object.values(S.groups)) {
     if (g.s !== cur() && g.s !== prev()) continue;
     if (!g.l && !CRAWL_PREVIOUS) continue;
+    // finishing last week: stored players need no re-read unless their totals moved, so queue one probe per group and let its response decide
+    const stored = g.s === prev() && finalPending() ? readGz(paths.groupFile(g.s, g.g), null)?.p : null;
+    let probed = false;
     for (const t of g.m) {
-      enqueueLog(g.s, g.g, t, g.l);
+      if (stored?.[t]?.o && S.players[t]?.lt?.[g.s] < g.s + SEASON_SECONDS) { if (!probed) { probed = true; enqueueLog(g.s, g.g, t, g.l); } }
+      else enqueueLog(g.s, g.g, t, g.l);
       if (ARMIES && g.s === prev() && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
-  if (DO_REFRESH) topUpRefresh();
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is
@@ -417,12 +406,13 @@ async function worker() {
     if (LIMIT_CALLS && apiStats.calls >= LIMIT_CALLS) break;
     const t = nextTask();
     if (!t) {
-      if (!inflight.size) { if (DO_REFRESH && TOP_N > 0 && topSet.length && Date.now() < deadline - 30_000) { await sleep(5000); continue; } break; } // idle, but the priority lane comes due every TOP_REFRESH_MIN minutes: wait for it until the time is up
+      if (!inflight.size) { if (MODE === 'all' && Date.now() < deadline - 30_000) { await sleep(5000); continue; } break; } // idle, but groups come due again every PROBE_MIN minutes: wait until the time is up
       await sleep(150); continue;
     }
     const k = keyOfTask(t); inflight.add(k);
     try {
       const ok = t.t === 'army' ? await doArmy(t) : t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
+      if (t.kind === 'refresh') { pendingRefresh.delete(`${t.season}|${t.tag}`); if (t.probe) probing.delete(`${t.season}|${t.group}`); }
       if (!ok && t.t === 'log') { queuedLog.delete(`${t.season}|${t.tag}`); if (t.kind === 'final') c.finalFail++; }
     } catch (e) { fatal = e; } finally { inflight.delete(k); }
   }

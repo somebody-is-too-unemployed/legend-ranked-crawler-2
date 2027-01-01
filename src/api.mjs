@@ -6,11 +6,22 @@ const MAX_RPS = Number(env.MAX_RPS ?? 20);
 
 export const apiStats = { calls: 0, errors: {}, samples: {} };
 let forbidden = 0, slot = 0;
+// Adaptive pacing: start at MAX_RPS, climb while the API is happy (up to RPS_CEILING), drop by 30% on a 429 and wait a minute before climbing again.
+const CEILING = Number(env.RPS_CEILING) || 60;
+let rps = Math.min(MAX_RPS, CEILING), nextRaise = Date.now() + 20_000, lastCut = 0;
+function slowDown() {
+  const now = Date.now();
+  if (!rps || now - lastCut < 3000) return; // one burst of 429s counts once
+  lastCut = now; nextRaise = now + 60_000; rps = Math.max(8, rps * 0.7);
+  console.warn(`429: slowing to ${rps.toFixed(0)} requests/s`);
+}
 
-async function throttle() { // spread requests evenly: at most MAX_RPS per second
-  if (!MAX_RPS) return;
-  const now = Date.now(); slot = Math.max(slot, now);
-  const wait = slot - now; slot += 1000 / MAX_RPS;
+async function throttle() { // spread requests evenly: at most rps per second
+  if (!rps) return;
+  const now = Date.now();
+  if (now > nextRaise) { rps = Math.min(CEILING, rps + 3); nextRaise = now + 20_000; }
+  slot = Math.max(slot, now);
+  const wait = slot - now; slot += 1000 / rps;
   if (wait > 0) await sleep(wait);
 }
 async function noteErr(kind, res) {
@@ -51,6 +62,7 @@ export async function api(pathname) {
     if (res.status === 200) return body;
     if (res.status === 404) return null;
     await noteErr(kind, res);
+    if (res.status === 429) slowDown();
     if (res.status === 403) { // bad key / IP not whitelisted
       if (++forbidden > 20) throw new Error(`Too many 403s: check COC_API_KEY and that it allows the proxy IP 45.79.218.79. First message: ${apiStats.samples[kind + ':403'] || ''}`);
       await sleep(1000); continue;

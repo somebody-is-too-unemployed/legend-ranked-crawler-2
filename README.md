@@ -115,6 +115,12 @@ Players who switch armies during the week blur this. Not available because the l
 * The current season id is read from the game (one profile call), with "anchor + n x 7 days" (`SEASON_ANCHOR`) only as a fallback.
 * If clan member entries carry no league field the crawler has to profile every clan member; the run summary counts these in `clanMembersNoLeague`.
 
+## How the crawl stays fresh
+
+Every `leaguegroup` response lists all 100 members' win/loss totals. Every `PROBE_MIN` minutes (10) the crawler reads one member's log per group and re-reads only the members whose totals moved. The final sweep of a finished week does the same.
+`crawl.yml` runs everything (`MODE=all`, 40 min, job limit 45); `refresh.yml` is a short catch-up between crawls. `LEAGUE_WEIGHTS` sets which leagues go first. The request rate starts at `MAX_RPS`, climbs to `RPS_CEILING` and backs off on 429.
+Where older sections mention `REFRESH_HOURS`, `TOP_N`, `TOP_REFRESH_MIN` or the priority lane, this replaces them.
+
 ## Final stats of a week
 
 When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in Los Angeles) the next crawl run switches to **finalizing** before it does anything else:

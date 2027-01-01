@@ -3,7 +3,7 @@
 import http from 'node:http';
 
 const PORT = Number(process.argv[2]) || 8787;
-const SEASON = 1796014800;
+const SEASON = Number(process.env.MOCK_SEASON) || 1796014800;
 const A = '0289PYLQGRJCUV';
 let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
 const tag = i => '#' + Array.from({ length: 8 }, (_, k) => A[(i * 31 + k * 17 + (i >> (k + 1))) % A.length]).join('') + (i % 10);
@@ -39,6 +39,7 @@ for (const [gt, mem] of groups) for (const p of mem) {
   const a = mkLog(na), d = mkLog(nd);
   stats.set(p.tag, { a, d, aw: a.filter(x => x.stars === 3).length, dw: d.filter(x => x.stars < 3).length });
 }
+if (process.env.MOCK_EXTRA) players.forEach((p, i) => { if (i % 10) return; const s = stats.get(p.tag); s.a.push({ ...s.a[0] }); if (s.a[0].stars === 3) s.aw++; });
 const league = t => ({ id: 105000036 - (t === 'I' ? 0 : t === 'II' ? 1 : 2), name: `Legend League ${t}` });
 const fmtBT = iso => iso.replace(/[-:]/g, '').replace(/\.\d+Z$/, '.000Z');
 let calls = {};

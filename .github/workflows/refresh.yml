@@ -1,8 +1,6 @@
-name: refresh-legend-ranked   # live re-read of this week's logs: top-250 priority lane, then stalest first
+name: refresh-legend-ranked   # short catch-up between crawls: check every group, re-read only players with new battles, then stop
 on:
-  # Started by the Discord bot (about every 15 min). The cron is only the fallback for when the bot is offline.
-  schedule:
-    - cron: '22,52 * * * *'
+  # Started by the Discord bot. No cron fallback: crawl.yml already does the live refresh while it runs.
   workflow_dispatch:
     inputs:
       minutes:
@@ -56,7 +54,10 @@ jobs:
           COC_API_BASE: ${{ vars.COC_API_BASE || 'https://cocproxy.royaleapi.dev/v1' }}
           LEGEND1_ROSTER_URL: ${{ vars.LEGEND1_ROSTER_URL }}
           MAX_MINUTES: ${{ github.event.inputs.minutes || '10' }}
-          MAX_RPS: ${{ vars.MAX_RPS || '20' }}
+          MAX_RPS: ${{ vars.MAX_RPS || '35' }}
+          RPS_CEILING: ${{ vars.RPS_CEILING || '60' }}
+          PROBE_MIN: ${{ vars.PROBE_MIN || '10' }}
+          LEAGUE_WEIGHTS: ${{ vars.LEAGUE_WEIGHTS }}
           KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=4096
