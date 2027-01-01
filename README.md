@@ -121,6 +121,8 @@ Every `leaguegroup` response lists all 100 members' win/loss totals. Every `PROB
 `crawl.yml` runs everything (`MODE=all`, 40 min, job limit 45); `refresh.yml` is a short catch-up between crawls. `LEAGUE_WEIGHTS` sets which leagues go first. The request rate starts at `MAX_RPS`, climbs to `RPS_CEILING` and backs off on 429.
 Where older sections mention `REFRESH_HOURS`, `TOP_N`, `TOP_REFRESH_MIN` or the priority lane, this replaces them.
 
+Coverage first: discovery gets the calls, with `REFRESH_SHARE` (0.2) kept for live refresh, and groups are checked every `PROBE_MIN` (now 30) minutes. Town halls and armies come mostly from other group members' battle logs. The rate ceiling `RPS_CEILING` is now 48.
+
 ## Final stats of a week
 
 When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in Los Angeles) the next crawl run switches to **finalizing** before it does anything else:

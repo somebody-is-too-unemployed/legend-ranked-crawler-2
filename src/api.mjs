@@ -7,7 +7,7 @@ const MAX_RPS = Number(env.MAX_RPS ?? 20);
 export const apiStats = { calls: 0, errors: {}, samples: {} };
 let forbidden = 0, slot = 0;
 // Adaptive pacing: start at MAX_RPS, climb while the API is happy (up to RPS_CEILING), drop by 30% on a 429 and wait a minute before climbing again.
-const CEILING = Number(env.RPS_CEILING) || 60;
+const CEILING = Number(env.RPS_CEILING) || 48;
 let rps = Math.min(MAX_RPS, CEILING), nextRaise = Date.now() + 20_000, lastCut = 0;
 function slowDown() {
   const now = Date.now();

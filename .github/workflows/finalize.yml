@@ -59,7 +59,7 @@ jobs:
           LEGEND1_ROSTER_URL: ${{ vars.LEGEND1_ROSTER_URL }}
           MAX_MINUTES: ${{ github.event.inputs.minutes || '25' }}
           MAX_RPS: ${{ vars.MAX_RPS || '35' }}
-          RPS_CEILING: ${{ vars.RPS_CEILING || '60' }}
+          RPS_CEILING: ${{ vars.RPS_CEILING || '48' }}
           KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=4096
