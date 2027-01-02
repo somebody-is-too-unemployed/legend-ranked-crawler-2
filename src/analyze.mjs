@@ -10,6 +10,7 @@
 //   data/stats/current.json     pointer to the newest analysed season
 // Armies are decoded with the website's own armyids.js / army.js / stats.js (vendor/, refreshed by `npm run sync-site`).
 import fs from 'node:fs';
+import { noteGroupStrength, writeBotFiles } from './bot-stats.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
@@ -196,10 +197,12 @@ function processSeason(season, SITE) {
   const idName = (cat, id) => (SITE.ARMY_IDS[cat][id] || [`#${id}`])[0];
   const groupLabel = key => (!key ? 'No troops' : key.startsWith('family:') ? key.slice(7).replace(/\b\w/g, c => c.toUpperCase()) : key.split(',').map(id => idName('troop', id)).join(' + '));
   let nGroups = 0;
+  const GROUPS = new Map(); // league -> [group tag, strength]
 
   for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.json.gz'))) {
     const g = readGz(path.join(dir, file)); if (!g || !analyzeLeague(g.league)) continue; nGroups++;
     noteGroupCutoffs(CUTS, g);
+    noteGroupStrength(GROUPS, g);
     for (const [tag, rec] of Object.entries(g.p)) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
@@ -309,6 +312,7 @@ function processSeason(season, SITE) {
     });
   }
   writeJson(path.join(out, 'summary.json'), { schema: SCHEMA, week, generatedAt, scopes: summary });
+  writeBotFiles(out, rows, GROUPS, { generatedAt, minAttacks: MIN_ATK, minDefenses: MIN_DEF });
 
   // ----- player files: one per last two characters of the tag -----
   const shardRows = new Map();   // shard key -> indexes into rows (a shard object is built, written and dropped one at a time)
